@@ -289,9 +289,16 @@ class DetailView(QScrollArea):
         self.hero.set_image(m.get("backdrop"), m.get("poster"))
         self.title.set(m.get("title") or "", m.get("logo"))
         kind_label = {"movie": "MOVIE", "show": "TV SERIES", "anime": "ANIME"}[m["kind"]]
-        if m.get("meta_status") == "failed":
+        status = m.get("meta_status")
+        if status == "ambiguous":
+            kind_label += "  ·  MULTIPLE MATCHES — USE ⋯ › FIX MATCH"
+        elif status == "failed":
             kind_label += "  ·  NO METADATA MATCH — USE ⋯ › FIX MATCH"
+        elif m.get("meta_error_kind") == "network_error":
+            kind_label += "  ·  METADATA RETRY SCHEDULED"
         self.kicker.setText(kind_label)
+        diag = [x for x in (m.get("meta_query") and f"Query: {m['meta_query']}", m.get("meta_error")) if x]
+        self.kicker.setToolTip("\n".join(diag))
         bits = []
         if m.get("year"):
             bits.append(str(m["year"]))

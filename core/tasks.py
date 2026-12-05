@@ -35,7 +35,7 @@ class LibraryWorker(QThread):
         self.status.emit(f"Scanning {i}/{n} · {name}")
 
     def run(self):
-        summary = {"added": 0, "removed": 0, "matched": 0, "failed": 0}
+        summary = {"added": 0, "removed": 0, "matched": 0, "ambiguous": 0, "failed": 0, "network_errors": 0}
         try:
             if self.rescan:
                 self.status.emit("Scanning folders…")
@@ -45,31 +45,52 @@ class LibraryWorker(QThread):
                     self.library_changed.emit()
             pending = self.db.pending_metadata()
             tmdb = self.settings.get("tmdb_api_key") or ""
+            search_cache: dict = {}
             for i, m in enumerate(pending, 1):
                 if self._stop:
                     break
                 self.status.emit(f"Fetching metadata {i}/{len(pending)} · {m['parsed_title']}")
                 try:
-                    result = scraper.auto_match(m, tmdb)
-                except scraper.ScrapeError:
-                    continue  # network trouble: leave pending, retry next launch
+                    result = scraper.auto_match(m, tmdb, cache=search_cache)
                 except Exception:  # a bug in one provider must not stop the whole run
                     sys.excepthook(*sys.exc_info())
-                    self.db.mark_meta_failed(m["id"])
-                    summary["failed"] += 1
-                    continue
-                if result is None:
-                    self.db.mark_meta_failed(m["id"])
+                    self.db.record_meta_result(
+                        m["id"], "error", query=m.get("parsed_title") or "",
+                        error_kind="error", error="Unexpected matcher error",
+                    )
                     summary["failed"] += 1
                     self.item_updated.emit(m["id"])
                     continue
-                meta, eps = result
-                self.db.apply_metadata(m["id"], meta, eps)
-                for url in (meta.get("poster"), meta.get("backdrop"), meta.get("logo")):
-                    if url:
-                        images.download(url)
-                summary["matched"] += 1
-                self.item_updated.emit(m["id"])
+
+                if result.status == "matched" and result.meta is not None:
+                    self.db.apply_metadata(m["id"], result.meta, result.episodes, query=result.query)
+                    for url in (result.meta.get("poster"), result.meta.get("backdrop"), result.meta.get("logo")):
+                        if url:
+                            images.download(url)
+                    summary["matched"] += 1
+                    self.item_updated.emit(m["id"])
+                elif result.status == "ambiguous":
+                    self.db.record_meta_result(
+                        m["id"], "ambiguous", query=result.query,
+                        error_kind="ambiguous", error=result.error,
+                    )
+                    summary["ambiguous"] += 1
+                    self.item_updated.emit(m["id"])
+                elif result.status == "network_error":
+                    self.db.record_meta_result(
+                        m["id"], "network_error", query=result.query,
+                        error_kind="network_error", error=result.error,
+                        retry_after=result.retry_after,
+                    )
+                    summary["network_errors"] += 1
+                    self.item_updated.emit(m["id"])
+                else:
+                    self.db.record_meta_result(
+                        m["id"], "not_found", query=result.query,
+                        error_kind="not_found", error=result.error,
+                    )
+                    summary["failed"] += 1
+                    self.item_updated.emit(m["id"])
         except _Stopped:
             pass
         except Exception:
@@ -93,7 +114,7 @@ class _Run(QRunnable):
         try:
             self.sig.ok.emit(self.fn(*self.args, **self.kwargs))
         except Exception as e:  # noqa: BLE001
-            self.sig.err.emit(str(e) or e.__class__.__name__)
+            self.sig.err.emit(scraper.sanitize_error(str(e) or e.__class__.__name__))
 
 
 _keep: set = set()
