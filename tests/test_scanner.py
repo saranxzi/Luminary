@@ -118,5 +118,92 @@ class CategoryTests(unittest.TestCase):
         self.assertNotEqual(kinds.get("2046"), "movie")
 
 
+class ReconciliationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.db = Database(self.root / "t.db")
+
+    def tearDown(self):
+        self.db.shutdown()
+        self.tmp.cleanup()
+
+    def test_reparse_preserves_watch_history_and_ids(self):
+        show_dir = self.root / "Shows" / "Loki (2021) Season 1 S01 (1080p BluRay x265 HEVC 10bit EAC3 5.1 Silence)"
+        show_dir.mkdir(parents=True)
+        ep1 = show_dir / "Loki (2021) - S01E01 - Glorious Purpose (1080p BluRay x265 Silence).mkv"
+        ep2 = show_dir / "Loki (2021) - S01E02 - The Variant (1080p BluRay x265 Silence).mkv"
+        ep1.write_bytes(b"a")
+        ep2.write_bytes(b"b")
+        st1, st2 = os.stat(ep1), os.stat(ep2)
+
+        # Simulate legacy broken scan ("series:lokis01silence") with existing watch progress
+        old_id = self.db.upsert_media("series:lokis01silence", "show", "Loki S01 Silence", 2021, str(show_dir))
+        self.db.add_file(str(ep1), st1.st_size, st1.st_mtime, old_id, 1, 1, absolute=False)
+        self.db.add_file(str(ep2), st2.st_size, st2.st_mtime, old_id, 1, 2, absolute=False)
+        self.db.mark_meta_failed(old_id, error="No match", query="Loki S01 Silence")
+        self.db.set_prefs(old_id, {"audio": 2, "sub": 1})
+        eps_before = {e["number"]: e for e in self.db.episodes(old_id)}
+        self.db.set_progress(episode_id=eps_before[1]["id"], position=2400, duration=2500)  # watched
+        self.db.set_progress(episode_id=eps_before[2]["id"], position=600, duration=2500)   # in progress
+
+        # Rescan with new parser
+        scan(self.db, [{"path": str(self.root / "Shows"), "kind": "show"}])
+        lib = self.db.library()
+        self.assertEqual(len(lib), 1)
+        m = lib[0]
+        self.assertEqual(m["id"], old_id)
+        self.assertEqual(m["key"], "series:loki")
+        self.assertEqual(m["parsed_title"], "Loki")
+        self.assertEqual(m["meta_status"], "pending")
+        self.assertEqual(m["prefs"], {"audio": 2, "sub": 1})
+        eps_after = {e["number"]: e for e in self.db.episodes(old_id)}
+        self.assertEqual(eps_after[1]["id"], eps_before[1]["id"])
+        self.assertEqual(eps_after[1]["watched"], 1)
+        self.assertEqual(eps_after[2]["position"], 600)
+
+    def test_manual_match_preserved_across_rescan(self):
+        show_dir = self.root / "Shows" / "Loki (2021) Season 1 S01 (1080p BluRay x265 Silence)"
+        show_dir.mkdir(parents=True)
+        ep1 = show_dir / "Loki (2021) - S01E01 - Glorious Purpose.mkv"
+        ep1.write_bytes(b"a")
+        st1 = os.stat(ep1)
+        mid = self.db.upsert_media("series:lokis01silence", "show", "Loki S01 Silence", 2021, str(show_dir))
+        self.db.add_file(str(ep1), st1.st_size, st1.st_mtime, mid, 1, 1, absolute=False)
+        self.db.apply_metadata(mid, {"title": "Loki (Custom)", "year": 2021, "ext_source": "tvmaze", "ext_id": "41007"}, lock=True)
+
+        scan(self.db, [{"path": str(self.root / "Shows"), "kind": "show"}])
+        m = self.db.media(mid)
+        self.assertEqual(m["title"], "Loki (Custom)")
+        self.assertEqual(m["match_locked"], 1)
+        self.assertEqual(m["ext_id"], "41007")
+        self.assertEqual(m["meta_status"], "ok")
+        self.assertEqual(self.db.pending_metadata(), [])
+
+    def test_same_title_different_years_stay_separate(self):
+        for yr in (1990, 2014):
+            d = self.root / "Shows" / f"The Flash ({yr})"
+            d.mkdir(parents=True)
+            (d / f"The.Flash.{yr}.S01E01.mkv").write_bytes(b"x")
+        scan(self.db, [{"path": str(self.root / "Shows"), "kind": "show"}])
+        lib = self.db.library()
+        self.assertEqual(len(lib), 2)
+        self.assertEqual({m["parsed_year"] for m in lib}, {1990, 2014})
+
+    def test_merge_media_preserves_history_on_conflict(self):
+        src = self.db.upsert_media("series:old", "show", "Old", 2021, "C:/Loki")
+        dst = self.db.upsert_media("series:loki", "show", "Loki", 2021, "C:/Loki")
+        self.db.add_file("C:/Loki/e1.mkv", 10, 1.0, src, 1, 1)
+        self.db.add_file("C:/Loki/e2.mkv", 10, 1.0, dst, 1, 2)
+        se1 = self.db.episodes(src)[0]
+        self.db.set_progress(episode_id=se1["id"], position=900, duration=1000)  # watched
+        merged = self.db.merge_media(src, dst)
+        self.assertEqual(merged, dst)
+        self.assertIsNone(self.db.media(src))
+        eps = {e["number"]: e for e in self.db.episodes(dst)}
+        self.assertEqual(eps[1]["watched"], 1)
+        self.assertEqual(eps[2]["file_path"], "C:/Loki/e2.mkv")
+
+
 if __name__ == "__main__":
     unittest.main()

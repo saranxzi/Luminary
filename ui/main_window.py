@@ -286,10 +286,15 @@ class MainWindow(QMainWindow):
             msg.append(f"{summary['added']} new file{'s' if summary['added'] != 1 else ''}")
         if summary.get("removed"):
             msg.append(f"{summary['removed']} removed")
+        if summary.get("ambiguous"):
+            msg.append(f"{summary['ambiguous']} need manual match")
         if summary.get("failed"):
             msg.append(f"{summary['failed']} unmatched")
+        if summary.get("network_errors"):
+            msg.append(f"{summary['network_errors']} network error{'s' if summary['network_errors'] != 1 else ''} (will retry)")
         if msg and self.current[0] != "player":
-            self.toast.show_message("Library updated  ·  " + ", ".join(msg), "check-circle")
+            icon_name = "info" if (summary.get("network_errors") or summary.get("ambiguous")) else "check-circle"
+            self.toast.show_message("Library updated  ·  " + ", ".join(msg), icon_name)
         if self._queued_scan is not None:
             q, self._queued_scan = self._queued_scan, None
             self.start_worker(q)

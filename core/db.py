@@ -32,10 +32,18 @@ CREATE TABLE IF NOT EXISTS media (
     status TEXT,
     numbering TEXT DEFAULT 'seasons',  -- seasons | absolute
     folder TEXT,
-    meta_status TEXT DEFAULT 'pending',-- pending | ok | failed
+    meta_status TEXT DEFAULT 'pending',-- pending | ok | failed | ambiguous
     match_locked INTEGER DEFAULT 0,
     available INTEGER DEFAULT 1,
     added_at REAL,
+    title_candidates TEXT,             -- json list of plausible cleaned titles
+    parse_signature TEXT,
+    meta_attempts INTEGER DEFAULT 0,
+    meta_last_attempt REAL,
+    meta_error_kind TEXT,
+    meta_error TEXT,
+    meta_query TEXT,
+    meta_next_retry REAL,
     -- movie watch state
     watched INTEGER DEFAULT 0,
     position REAL DEFAULT 0,
@@ -82,7 +90,7 @@ def _row(r: sqlite3.Row | None) -> dict | None:
     if r is None:
         return None
     d = dict(r)
-    for k in ("genres", "cast_list", "prefs"):
+    for k in ("genres", "cast_list", "prefs", "title_candidates"):
         if k in d and isinstance(d[k], str):
             try:
                 d[k] = json.loads(d[k])
@@ -152,14 +160,51 @@ class Database:
         self._raw = raw
         self.conn = _LockedConnection(raw, self.write_lock)
         with self.write_lock:
+            existing_tables = {r["name"] for r in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             self.conn.executescript(SCHEMA)
-            for table, col, ddl in (("media", "parsed_year", "INTEGER"), ("media", "logo", "TEXT"),
-                                    ("media", "numbering", "TEXT DEFAULT 'seasons'"),
-                                    ("files", "absolute", "INTEGER DEFAULT 0")):
-                cols = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}
-                if col not in cols:
-                    self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+            migrations = (
+                ("media", "parsed_year", "INTEGER"),
+                ("media", "logo", "TEXT"),
+                ("media", "numbering", "TEXT DEFAULT 'seasons'"),
+                ("media", "title_candidates", "TEXT"),
+                ("media", "parse_signature", "TEXT"),
+                ("media", "meta_attempts", "INTEGER DEFAULT 0"),
+                ("media", "meta_last_attempt", "REAL"),
+                ("media", "meta_error_kind", "TEXT"),
+                ("media", "meta_error", "TEXT"),
+                ("media", "meta_query", "TEXT"),
+                ("media", "meta_next_retry", "REAL"),
+                ("files", "absolute", "INTEGER DEFAULT 0"),
+            )
+            needed = []
+            cols_by_table: dict[str, set[str]] = {}
+            for table, col, ddl in migrations:
+                if table not in cols_by_table:
+                    cols_by_table[table] = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}
+                if col not in cols_by_table[table]:
+                    needed.append((table, col, ddl))
+            if needed and "media" in existing_tables and self.path != ":memory:":
+                self._backup_before_migration()
+            for table, col, ddl in needed:
+                self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
             self.conn.commit()
+
+    def _backup_before_migration(self) -> None:
+        p = Path(self.path)
+        if not p.exists():
+            return
+        bdir = p.parent / "backups"
+        bdir.mkdir(parents=True, exist_ok=True)
+        out = bdir / f"library-pre-migrate-{int(time.time())}.db"
+        if out.exists():
+            return
+        dst = sqlite3.connect(out.as_posix())
+        try:
+            self._raw.backup(dst)
+        except sqlite3.Error:
+            pass
+        finally:
+            dst.close()
 
     def shutdown(self):
         with self.write_lock:
@@ -177,20 +222,145 @@ class Database:
     def media_keys(self) -> dict[str, tuple[int, str]]:
         return {r["key"]: (r["id"], r["kind"]) for r in self.conn.execute("SELECT id, key, kind FROM media")}
 
+    def media_index(self) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT id, key, kind, title, parsed_title, parsed_year, folder, meta_status, meta_error_kind, "
+            "match_locked, parse_signature, ext_source, ext_id FROM media"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
     def upsert_media(self, key: str, kind: str, title: str, year: int | None, folder: str | None,
-                     force_kind: bool = False) -> int:
+                     force_kind: bool = False, title_candidates: tuple[str, ...] | list[str] | None = None,
+                     parse_signature: str | None = None) -> int:
         """Find or create a library item. A forced kind (folder category / override) wins."""
+        cands_json = json.dumps(list(title_candidates)) if title_candidates else None
         with self.write_lock, self.conn:
-            r = self.conn.execute("SELECT id, kind FROM media WHERE key=?", (key,)).fetchone()
+            r = self.conn.execute(
+                "SELECT id, kind, meta_status, match_locked, parse_signature, parsed_title, parsed_year "
+                "FROM media WHERE key=?", (key,)
+            ).fetchone()
             if r:
                 self.conn.execute("UPDATE media SET available=1 WHERE id=?", (r["id"],))
                 if force_kind and r["kind"] != kind:
-                    self.conn.execute("UPDATE media SET kind=?, meta_status='pending', match_locked=0 WHERE id=?",
-                                      (kind, r["id"]))
+                    self.conn.execute(
+                        "UPDATE media SET kind=?, title=?, parsed_title=?, parsed_year=?, year=?, folder=?, "
+                        "title_candidates=?, parse_signature=?, meta_status='pending', match_locked=0, "
+                        "ext_source=NULL, ext_id=NULL, meta_next_retry=NULL, meta_error_kind=NULL, meta_error=NULL "
+                        "WHERE id=?",
+                        (kind, title, title, year, year, folder, cands_json, parse_signature, r["id"]),
+                    )
+                else:
+                    sig_changed = parse_signature and r["parse_signature"] != parse_signature
+                    if sig_changed or r["parsed_title"] != title or r["parsed_year"] != year:
+                        self.conn.execute(
+                            "UPDATE media SET parsed_title=?, parsed_year=?, folder=COALESCE(?, folder), "
+                            "title_candidates=?, parse_signature=? WHERE id=?",
+                            (title, year, folder, cands_json, parse_signature, r["id"]),
+                        )
+                        if not r["match_locked"] and r["meta_status"] != "ok":
+                            self.conn.execute(
+                                "UPDATE media SET title=?, year=?, meta_status='pending', meta_next_retry=NULL, "
+                                "meta_error_kind=NULL, meta_error=NULL WHERE id=?",
+                                (title, year, r["id"]),
+                            )
                 return r["id"]
             return self.conn.execute(
-                "INSERT INTO media(key,kind,title,parsed_title,parsed_year,year,folder,added_at) VALUES(?,?,?,?,?,?,?,?)",
-                (key, kind, title, title, year, year, folder, time.time())).lastrowid
+                "INSERT INTO media(key,kind,title,parsed_title,parsed_year,year,folder,added_at,"
+                "title_candidates,parse_signature) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (key, kind, title, title, year, year, folder, time.time(), cands_json, parse_signature),
+            ).lastrowid
+
+    def reconcile_media(self, media_id: int, new_key: str, kind: str, title: str, year: int | None,
+                        folder: str | None, force_kind: bool = False,
+                        title_candidates: tuple[str, ...] | list[str] | None = None,
+                        parse_signature: str | None = None) -> int:
+        """Update a media item's key/parsed metadata in place, preserving ID and watch history."""
+        cands_json = json.dumps(list(title_candidates)) if title_candidates else None
+        with self.write_lock, self.conn:
+            r = self.conn.execute(
+                "SELECT id, kind, meta_status, match_locked FROM media WHERE id=?", (media_id,)
+            ).fetchone()
+            if not r:
+                return self.upsert_media(new_key, kind, title, year, folder, force_kind,
+                                         title_candidates, parse_signature)
+            self.conn.execute(
+                "UPDATE media SET key=?, available=1, parsed_title=?, parsed_year=?, folder=COALESCE(?, folder), "
+                "title_candidates=?, parse_signature=? WHERE id=?",
+                (new_key, title, year, folder, cands_json, parse_signature, media_id),
+            )
+            if force_kind and r["kind"] != kind:
+                self.conn.execute(
+                    "UPDATE media SET kind=?, title=?, year=?, meta_status='pending', match_locked=0, "
+                    "ext_source=NULL, ext_id=NULL, meta_next_retry=NULL, meta_error_kind=NULL, meta_error=NULL "
+                    "WHERE id=?",
+                    (kind, title, year, media_id),
+                )
+            elif not r["match_locked"] and r["meta_status"] != "ok":
+                self.conn.execute(
+                    "UPDATE media SET title=?, year=?, meta_status='pending', meta_next_retry=NULL, "
+                    "meta_error_kind=NULL, meta_error=NULL WHERE id=?",
+                    (title, year, media_id),
+                )
+            return media_id
+
+    def merge_media(self, src_id: int, dst_id: int) -> int:
+        """Transactionally merge duplicate media `src_id` into `dst_id`, keeping watch state."""
+        if src_id == dst_id:
+            return dst_id
+        with self.write_lock, self.conn:
+            src = self.conn.execute("SELECT * FROM media WHERE id=?", (src_id,)).fetchone()
+            dst = self.conn.execute("SELECT * FROM media WHERE id=?", (dst_id,)).fetchone()
+            if not src or not dst:
+                return dst_id if dst else src_id
+            self.conn.execute("UPDATE files SET media_id=? WHERE media_id=?", (dst_id, src_id))
+            for sep in self.conn.execute("SELECT * FROM episodes WHERE media_id=?", (src_id,)).fetchall():
+                dep = self.conn.execute(
+                    "SELECT * FROM episodes WHERE media_id=? AND season=? AND number=?",
+                    (dst_id, sep["season"], sep["number"]),
+                ).fetchone()
+                if dep is None:
+                    self.conn.execute("UPDATE episodes SET media_id=? WHERE id=?", (dst_id, sep["id"]))
+                    continue
+                watched = max(dep["watched"] or 0, sep["watched"] or 0)
+                if watched:
+                    pos = 0.0
+                elif (sep["last_played"] or 0) > (dep["last_played"] or 0) and (sep["position"] or 0) > 0:
+                    pos = sep["position"]
+                else:
+                    pos = dep["position"] or sep["position"] or 0.0
+                dur = dep["duration"] or sep["duration"] or 0.0
+                lp = max(dep["last_played"] or 0, sep["last_played"] or 0) or None
+                fp = dep["file_path"] or sep["file_path"]
+                self.conn.execute(
+                    "UPDATE episodes SET watched=?, position=?, duration=?, last_played=?, file_path=?, "
+                    "title=COALESCE(title, ?), overview=COALESCE(overview, ?), still=COALESCE(still, ?), "
+                    "air_date=COALESCE(air_date, ?), runtime=COALESCE(runtime, ?) WHERE id=?",
+                    (watched, pos, dur, lp, fp, sep["title"], sep["overview"], sep["still"],
+                     sep["air_date"], sep["runtime"], dep["id"]),
+                )
+                self.conn.execute("DELETE FROM episodes WHERE id=?", (sep["id"],))
+            # Merge top-level watch state, prefs, and manual match if dst is unlocked
+            watched = max(dst["watched"] or 0, src["watched"] or 0)
+            pos = 0.0 if watched else (dst["position"] or src["position"] or 0.0)
+            dur = dst["duration"] or src["duration"] or 0.0
+            lp = max(dst["last_played"] or 0, src["last_played"] or 0) or None
+            prefs = dst["prefs"] or src["prefs"]
+            self.conn.execute(
+                "UPDATE media SET available=1, watched=?, position=?, duration=?, last_played=?, prefs=? WHERE id=?",
+                (watched, pos, dur, lp, prefs, dst_id),
+            )
+            if not dst["match_locked"] and src["match_locked"]:
+                self.conn.execute(
+                    "UPDATE media SET title=?, year=?, overview=?, genres=?, cast_list=?, director=?, rating=?, "
+                    "runtime=?, poster=?, backdrop=?, logo=?, ext_source=?, ext_id=?, imdb_id=?, "
+                    "total_episodes=?, status=?, meta_status=?, match_locked=1 WHERE id=?",
+                    (src["title"], src["year"], src["overview"], src["genres"], src["cast_list"],
+                     src["director"], src["rating"], src["runtime"], src["poster"], src["backdrop"],
+                     src["logo"], src["ext_source"], src["ext_id"], src["imdb_id"],
+                     src["total_episodes"], src["status"], src["meta_status"], dst_id),
+                )
+            self.conn.execute("DELETE FROM media WHERE id=?", (src_id,))
+        return dst_id
 
     def add_file(self, path: str, size: int, mtime: float, media_id: int, season: int | None = None,
                  episode: int | None = None, episode_end: int | None = None, absolute: bool = False) -> None:
@@ -252,22 +422,37 @@ class Database:
                 "AND NOT EXISTS(SELECT 1 FROM episodes e WHERE e.media_id = media.id "
                 "AND (e.watched = 1 OR e.position > 0))")
 
-    def pending_metadata(self) -> list[dict]:
+    def pending_metadata(self, now: float | None = None) -> list[dict]:
+        ts = time.time() if now is None else now
         rows = self.conn.execute(
-            "SELECT * FROM media WHERE meta_status='pending' AND available=1 ORDER BY id").fetchall()
+            "SELECT m.*, COALESCE((SELECT COUNT(*) FROM files f WHERE f.media_id = m.id), 0) AS owned "
+            "FROM media m WHERE m.available=1 AND ("
+            "  (m.meta_status='pending' AND (m.meta_next_retry IS NULL OR m.meta_next_retry <= ?)) "
+            "  OR (m.match_locked=0 AND m.meta_status='failed' AND m.meta_error_kind='not_found' "
+            "      AND m.meta_next_retry IS NOT NULL AND m.meta_next_retry <= ?)"
+            ") ORDER BY m.id",
+            (ts, ts),
+        ).fetchall()
         return [_row(r) for r in rows]
 
     def reset_metadata(self, media_id: int | None = None) -> None:
-        """Queue a metadata refresh: one title (also unlocking a manual match) or every unlocked title."""
+        """Queue a metadata refresh: one item (keeping confirmed/manual ID) or every unlocked item."""
         with self.write_lock, self.conn:
             if media_id is None:
-                self.conn.execute("UPDATE media SET meta_status='pending' WHERE match_locked=0")
+                self.conn.execute(
+                    "UPDATE media SET meta_status='pending', meta_next_retry=NULL, meta_error_kind=NULL, "
+                    "meta_error=NULL, ext_source=NULL, ext_id=NULL WHERE match_locked=0"
+                )
             else:
-                self.conn.execute("UPDATE media SET meta_status='pending', match_locked=0 WHERE id=?", (media_id,))
+                self.conn.execute(
+                    "UPDATE media SET meta_status='pending', meta_next_retry=NULL, meta_error_kind=NULL, "
+                    "meta_error=NULL WHERE id=?",
+                    (media_id,),
+                )
 
     # ------------------------------------------------------------------ metadata
     def apply_metadata(self, media_id: int, meta: dict, episodes: list[dict] | None = None,
-                       lock: bool = False) -> None:
+                       lock: bool = False, query: str | None = None) -> None:
         cols = ["title", "year", "overview", "genres", "cast_list", "director", "rating", "runtime",
                 "poster", "backdrop", "logo", "ext_source", "ext_id", "imdb_id", "total_episodes", "status"]
         vals = []
@@ -279,7 +464,18 @@ class Database:
                     v = json.dumps(v)
                 sets.append(f"{c}=?")
                 vals.append(v)
-        sets.append("meta_status='ok'")
+        sets += [
+            "meta_status='ok'",
+            "meta_attempts=0",
+            "meta_last_attempt=?",
+            "meta_error_kind=NULL",
+            "meta_error=NULL",
+            "meta_next_retry=NULL",
+        ]
+        vals.append(time.time())
+        if query is not None:
+            sets.append("meta_query=?")
+            vals.append(query)
         if lock:
             sets.append("match_locked=1")
         with self.write_lock, self.conn:
@@ -305,9 +501,41 @@ class Database:
                     if (r["season"], r["number"]) not in known:
                         self.conn.execute("DELETE FROM episodes WHERE id=?", (r["id"],))
 
-    def mark_meta_failed(self, media_id: int) -> None:
+    def record_meta_result(self, media_id: int, status: str, *, query: str = "",
+                           error_kind: str | None = None, error: str | None = None,
+                           retry_after: float | None = None, now: float | None = None) -> None:
+        """Persist failure/ambiguity diagnostics and schedule controlled retries."""
+        ts = time.time() if now is None else now
         with self.write_lock, self.conn:
-            self.conn.execute("UPDATE media SET meta_status='failed' WHERE id=?", (media_id,))
+            r = self.conn.execute("SELECT meta_attempts FROM media WHERE id=?", (media_id,)).fetchone()
+            attempts = ((r["meta_attempts"] or 0) + 1) if r else 1
+            if status == "network_error":
+                delay = max(float(retry_after), 5.0) if retry_after is not None else min(
+                    3600.0, 30.0 * (2 ** min(attempts - 1, 6))
+                )
+                meta_status = "pending"
+                next_retry = ts + delay
+                ek = "network_error"
+            elif status == "ambiguous":
+                meta_status = "ambiguous"
+                next_retry = None
+                ek = "ambiguous"
+            elif status == "not_found":
+                meta_status = "failed"
+                next_retry = ts + 86400.0
+                ek = "not_found"
+            else:
+                meta_status = "failed"
+                next_retry = None
+                ek = error_kind or "error"
+            self.conn.execute(
+                "UPDATE media SET meta_status=?, meta_attempts=?, meta_last_attempt=?, "
+                "meta_error_kind=?, meta_error=?, meta_query=?, meta_next_retry=? WHERE id=?",
+                (meta_status, attempts, ts, ek, error, query, next_retry, media_id),
+            )
+
+    def mark_meta_failed(self, media_id: int, error: str | None = None, query: str = "") -> None:
+        self.record_meta_result(media_id, "not_found", query=query, error_kind="not_found", error=error)
 
     def set_kind(self, media_id: int, kind: str) -> None:
         with self.write_lock, self.conn:

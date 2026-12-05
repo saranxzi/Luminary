@@ -22,6 +22,10 @@ class MovieTests(unittest.TestCase):
         (r"Movies\Heat (1995)\Heat.1995.1080p.mkv", None, "Heat", 1995),
         (r"Movies\Heat (1995)\movie.mkv", None, "Heat", 1995),
         (r"Movies\2001 A Space Odyssey 1968.mkv", None, "2001 A Space Odyssey", 1968),
+        (r"Movies\1917 (2019) 1080p BluRay x265-GROUP.mkv", None, "1917", 2019),
+        (r"Movies\Silence (2016) 1080p BluRay x264.mkv", None, "Silence", 2016),
+        (r"Movies\Birdman or (The Unexpected Virtue of Ignorance) (2014) 1080p.mkv",
+         None, "Birdman or (The Unexpected Virtue of Ignorance)", 2014),
         # numbers in titles never become episodes in a movie folder
         (r"Films\Ocean's 11 (2001).mkv", KIND_MOVIE, "Ocean's 11", 2001),
         (r"Films\2046 (2004).mkv", KIND_MOVIE, "2046", 2004),
@@ -57,6 +61,14 @@ class EpisodeTests(unittest.TestCase):
         (r"Shows\Sherlock (2010)\Season 1\Sherlock 101.mkv", None, KIND_SHOW, "Sherlock", 1, 1, None, False),
         (r"Shows\Severance Season 1\Severance - 03.mkv", None, KIND_SHOW, "Severance", 1, 3, None, False),
         (r"Shows\Planet Earth\01 - From Pole to Pole.mkv", None, KIND_SHOW, "Planet Earth", 1, 1, None, True),
+        # Loki & noisy season folders / numbered titles
+        (r"Shows\Loki (2021) Season 1 S01 (1080p BluRay x265 HEVC 10bit EAC3 5.1 Silence)"
+         r"\Loki (2021) - S01E01 - Glorious Purpose (1080p BluRay x265 Silence).mkv",
+         None, KIND_SHOW, "Loki", 1, 1, None, False),
+        (r"Shows\Loki S01\Loki.S01E01.mkv", None, KIND_SHOW, "Loki", 1, 1, None, False),
+        (r"Shows\Loki\Season 1\S01E01.mkv", None, KIND_SHOW, "Loki", 1, 1, None, False),
+        (r"Shows\Season 1 (Noise)\Loki.S01E01.mkv", None, KIND_SHOW, "Loki", 1, 1, None, False),
+        (r"Shows\The.100.S01E01.720p.mkv", None, KIND_SHOW, "The 100", 1, 1, None, False),
         # anime
         (r"Anime\Bleach [BD] [1080p] [HEVC]\[2004] [Season 1] Bleach\Bleach 001 1080p HEVC 10 bit FLAC.mkv",
          None, KIND_ANIME, "Bleach", 1, 1, None, True),
@@ -91,6 +103,18 @@ class EpisodeTests(unittest.TestCase):
     def test_unnumbered_file_in_series_goes_to_specials(self):
         r = p(r"TV\Severance\Severance - Main Title Sequence.mkv", KIND_SHOW)
         self.assertEqual((r.kind, r.title, r.season, r.episode), (KIND_SHOW, "Severance", 0, None))
+
+    def test_loki_structured_fields_and_candidates(self):
+        r = p(
+            r"Loki (2021) Season 1 S01 (1080p BluRay x265 HEVC 10bit EAC3 5.1 Silence)"
+            r"\Loki (2021) - S01E01 - Glorious Purpose (1080p BluRay x265 Silence).mkv",
+            KIND_SHOW,
+        )
+        self.assertEqual((r.title, r.year, r.kind, r.season, r.episode), ("Loki", 2021, KIND_SHOW, 1, 1))
+        self.assertEqual(r.quality, "1080p")
+        self.assertEqual(r.source, "Blu-ray")
+        self.assertEqual(r.release_group, "Silence")
+        self.assertIn("Loki", r.title_candidates)
 
 
 class ExtrasTests(unittest.TestCase):

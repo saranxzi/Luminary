@@ -1,8 +1,8 @@
 """Walks library folders and keeps the database in step with what is on disk.
 
 Every file is re-resolved on every scan (filename parsing is cheap), so a changed folder
-category, a per-title override or a smarter parser re-files existing files automatically.
-Only files whose assignment or size/mtime changed touch the database.
+category, a per-title override, or a smarter parser reconciles existing items and watch
+history automatically. Only files whose assignment or size/mtime/parse changed touch the DB.
 """
 from __future__ import annotations
 
@@ -73,10 +73,22 @@ def classify(path: str, folders: list[dict], overrides: dict[str, str] | None = 
     return root, kind
 
 
-def media_key(pf: ParsedFile, path: str) -> str:
+def media_key(pf: ParsedFile, path: str, by_key: dict[str, dict] | None = None,
+              scanned_folders: dict[tuple[str, str], str] | None = None) -> str:
     if pf.kind == KIND_MOVIE:
         return f"movie:{os.path.normcase(path)}"
-    return f"series:{normalize_key(pf.title)}"
+    if scanned_folders and pf.show_folder:
+        existing_key = scanned_folders.get((pf.kind, os.path.normcase(pf.show_folder)))
+        if existing_key:
+            return existing_key
+    base = f"series:{normalize_key(pf.title)}"
+    if by_key and pf.year:
+        existing = by_key.get(base)
+        if existing and existing["kind"] == pf.kind and existing.get("parsed_year"):
+            if abs(int(existing["parsed_year"]) - int(pf.year)) >= 2:
+                if os.path.normcase(existing.get("folder") or "") != os.path.normcase(pf.show_folder or ""):
+                    return f"{base}:{pf.year}"
+    return base
 
 
 def _target(pf: ParsedFile) -> tuple:
@@ -90,7 +102,10 @@ def scan(db: Database, folders, progress: Callable[[str, int, int], None] | None
     folders = _norm_folders(folders)
     res = ScanResult()
     known = db.known_files()
-    keys = db.media_keys()
+    index = db.media_index()
+    by_key = {m["key"]: m for m in index}
+    by_id = {m["id"]: m for m in index}
+    scanned_folders: dict[tuple[str, str], str] = {}
     found = list(dict.fromkeys(p for f in folders if os.path.isdir(f["path"]) for p in iter_video_files(f["path"])))
     res.total = len(found)
     seen: set[str] = set()
@@ -106,17 +121,80 @@ def scan(db: Database, folders, progress: Callable[[str, int, int], None] | None
         if pf is None:  # extras (trailers, featurettes…)
             continue
         seen.add(path)
-        key, target = media_key(pf, path), _target(pf)
-        prev, item = known.get(path), keys.get(key)
-        if (prev and item and prev["media_id"] == item[0] and prev["size"] == st.st_size
+        key, target = media_key(pf, path, by_key, scanned_folders), _target(pf)
+        prev = known.get(path)
+        item = by_key.get(key)
+        if (prev and item and prev["media_id"] == item["id"] and prev["size"] == st.st_size
                 and abs((prev["mtime"] or 0) - st.st_mtime) < 1
                 and (prev["season"], prev["episode"], prev["episode_end"], prev["absolute"]) == target
-                and (forced is None or item[1] == pf.kind)):
+                and (forced is None or item["kind"] == pf.kind)
+                and item.get("parse_signature") == pf.parse_signature):
+            if pf.kind != KIND_MOVIE and pf.show_folder:
+                scanned_folders[(pf.kind, os.path.normcase(pf.show_folder))] = key
             res.unchanged += 1
             continue
+
         folder = str(Path(path).parent) if pf.kind == KIND_MOVIE else pf.show_folder
-        mid = db.upsert_media(key, pf.kind, pf.title, pf.year, folder, force_kind=forced is not None)
-        keys[key] = (mid, pf.kind if forced or not item else item[1])
+        mid: int
+        prev_m = by_id.get(prev["media_id"]) if prev else None
+        if prev_m and prev_m["key"] != key and pf.kind != KIND_MOVIE and prev_m["kind"] != KIND_MOVIE:
+            same_folder = os.path.normcase(prev_m.get("folder") or "") == os.path.normcase(folder or "")
+            if item is None and same_folder:
+                mid = db.reconcile_media(
+                    prev_m["id"], key, pf.kind, pf.title, pf.year, folder,
+                    force_kind=forced is not None,
+                    title_candidates=pf.title_candidates,
+                    parse_signature=pf.parse_signature,
+                )
+                by_key.pop(prev_m["key"], None)
+                prev_m.update(key=key, parsed_title=pf.title, parsed_year=pf.year,
+                              folder=folder, parse_signature=pf.parse_signature)
+                if forced is not None:
+                    prev_m["kind"] = pf.kind
+                by_key[key] = prev_m
+            elif item is not None and item["id"] != prev_m["id"] and same_folder:
+                mid = db.merge_media(prev_m["id"], item["id"])
+                by_key.pop(prev_m["key"], None)
+                by_id.pop(prev_m["id"], None)
+                for row in known.values():
+                    if row["media_id"] == prev_m["id"]:
+                        row["media_id"] = mid
+            else:
+                mid = db.upsert_media(
+                    key, pf.kind, pf.title, pf.year, folder,
+                    force_kind=forced is not None,
+                    title_candidates=pf.title_candidates,
+                    parse_signature=pf.parse_signature,
+                )
+        else:
+            mid = db.upsert_media(
+                key, pf.kind, pf.title, pf.year, folder,
+                force_kind=forced is not None,
+                title_candidates=pf.title_candidates,
+                parse_signature=pf.parse_signature,
+            )
+
+        if key not in by_key or by_key[key]["id"] != mid:
+            row = {
+                "id": mid,
+                "key": key,
+                "kind": pf.kind,
+                "title": pf.title,
+                "parsed_title": pf.title,
+                "parsed_year": pf.year,
+                "folder": folder,
+                "parse_signature": pf.parse_signature,
+            }
+            by_key[key] = row
+            by_id[mid] = row
+        else:
+            row = by_key[key]
+            row["parse_signature"] = pf.parse_signature
+            if forced is not None:
+                row["kind"] = pf.kind
+        if pf.kind != KIND_MOVIE and folder:
+            scanned_folders[(pf.kind, os.path.normcase(folder))] = key
+
         db.add_file(path, st.st_size, st.st_mtime, mid, *target[:3], absolute=bool(target[3]))
         if prev:
             res.moved += 1
